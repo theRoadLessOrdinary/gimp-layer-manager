@@ -4,7 +4,8 @@ import gi
 gi.require_version('Gimp', '3.0')
 gi.require_version('GimpUi', '3.0')
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gimp, GimpUi, GLib, Gtk
+gi.require_version('Gdk', '3.0')
+from gi.repository import Gimp, GimpUi, GLib, Gtk, Gdk
 import sys
 import json
 import os
@@ -243,29 +244,17 @@ def add_layers(image, active, count, prefix, above, counter):
     Gimp.displays_flush()
     return counter
 
-def create_group_from_selected(image, name, group_counter, include_selected=True):
-    """Create a new group at the position of the topmost selected layer.
-    If include_selected is True, move all selected layers into it.
-    Returns updated counter."""
-    selected = [d for d in image.get_selected_drawables() if isinstance(d, Gimp.Layer)]
-    if not selected:
-        return group_counter
-
-    # Find topmost selected layer by position in flat list
-    all_layers = get_all_layers(image)
-    id_set = {l.get_id() for l in selected}
+def _topmost_selected_insert_pos(image, id_set, all_layers):
+    """Find the topmost layer among id_set (by flat position) and return
+    (top_layer, insert_parent, pos) for inserting a new item at its place."""
     top_layer = None
     for l in all_layers:
         if l.get_id() in id_set:
             top_layer = l
             break
     if not top_layer:
-        return group_counter
+        return None, None, 0
 
-    group_name = f"{name} {group_counter}"
-    group_counter += 1
-
-    # Determine insertion parent and position from top_layer
     parent = top_layer.get_parent() if hasattr(top_layer, 'get_parent') else None
     insert_parent = parent if (parent and isinstance(parent, Gimp.GroupLayer)) else None
     if insert_parent:
@@ -280,6 +269,24 @@ def create_group_from_selected(image, name, group_counter, include_selected=True
             pos = next(i for i, l in enumerate(top_level) if l.get_id() == top_layer.get_id())
         except StopIteration:
             pos = 0
+    return top_layer, insert_parent, pos
+
+def create_group_from_selected(image, name, group_counter, include_selected=True):
+    """Create a new group at the position of the topmost selected layer.
+    If include_selected is True, move all selected layers into it.
+    Returns updated counter."""
+    selected = [d for d in image.get_selected_drawables() if isinstance(d, Gimp.Layer)]
+    if not selected:
+        return group_counter
+
+    all_layers = get_all_layers(image)
+    id_set = {l.get_id() for l in selected}
+    top_layer, insert_parent, pos = _topmost_selected_insert_pos(image, id_set, all_layers)
+    if not top_layer:
+        return group_counter
+
+    group_name = f"{name} {group_counter}"
+    group_counter += 1
 
     image.undo_group_start()
     group = Gimp.GroupLayer.new(image, group_name)
@@ -292,6 +299,68 @@ def create_group_from_selected(image, name, group_counter, include_selected=True
     image.undo_group_end()
     Gimp.displays_flush()
     return group_counter
+
+def new_layer_from_selected(image):
+    """Like GIMP's 'New from Visible', but the source set is the currently
+    selected layers/groups (each rendered with its own existing visibility/
+    opacity/mode) instead of whatever happens to be visible. Non-destructive:
+    original layers are untouched. Returns the new layer, or None."""
+    selected = [d for d in image.get_selected_drawables() if isinstance(d, Gimp.Layer)]
+    if not selected:
+        return None
+
+    all_layers = get_all_layers(image)
+    id_set = {l.get_id() for l in selected}
+    top_layer, insert_parent, pos = _topmost_selected_insert_pos(image, id_set, all_layers)
+    if not top_layer:
+        return None
+
+    # Force on: selected items themselves, plus any ancestor groups they need
+    # to actually render (otherwise a hidden parent group would blank them out).
+    force_visible_ids = set(id_set)
+    for l in selected:
+        p = l.get_parent() if hasattr(l, 'get_parent') else None
+        while p:
+            force_visible_ids.add(p.get_id())
+            p = p.get_parent() if hasattr(p, 'get_parent') else None
+
+    # Descendants of a selected group keep their own existing visibility, so
+    # the group renders exactly as it currently looks, instead of being
+    # force-hidden by the "everything else off" pass below.
+    protected_ids = set()
+    for l in selected:
+        if is_group(l):
+            protected_ids.update(c.get_id() for c in get_all_children(l))
+
+    force_true_idx = {i for i, l in enumerate(all_layers) if l.get_id() in force_visible_ids}
+    protected_idx  = {i for i, l in enumerate(all_layers) if l.get_id() in protected_ids}
+
+    dup_image = image.duplicate()
+    dup_layers = get_all_layers(dup_image)
+    if len(dup_layers) != len(all_layers):
+        dup_image.delete()
+        return None
+
+    for i, layer in enumerate(dup_layers):
+        if i in force_true_idx:
+            layer.set_visible(True)
+        elif i not in protected_idx:
+            layer.set_visible(False)
+
+    merged = dup_image.merge_visible_layers(Gimp.MergeType.CLIP_TO_IMAGE)
+    if not merged:
+        dup_image.delete()
+        return None
+
+    new_layer = Gimp.Layer.new_from_drawable(merged, image)
+    new_layer.set_name(f"{top_layer.get_name()} (from selected)")
+    dup_image.delete()
+
+    image.undo_group_start()
+    image.insert_layer(new_layer, insert_parent, pos)
+    image.undo_group_end()
+    Gimp.displays_flush()
+    return new_layer
 
 SETS_FILE = os.path.expanduser('~/.config/GIMP/3.2/layer-manager-sets.json')
 
@@ -308,6 +377,52 @@ def save_sets(sets):
             json.dump(sets, f, indent=2)
     except Exception:
         pass
+
+#------------------------------------------------------------------------------
+# Layers state (named views): visibility/lock/expanded snapshot, matched by
+# layer name on restore since layer IDs don't persist across sessions.
+#------------------------------------------------------------------------------
+STATES_FILE = os.path.expanduser('~/.config/GIMP/3.2/layer-manager-states.json')
+
+def load_states():
+    try:
+        with open(STATES_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def save_states(states):
+    try:
+        with open(STATES_FILE, 'w') as f:
+            json.dump(states, f, indent=2)
+    except Exception:
+        pass
+
+def capture_layers_state(image):
+    """Snapshot visibility/lock/expanded for every layer, keyed by name.
+    If names repeat, the last layer with that name wins the snapshot."""
+    state = {}
+    for layer in get_all_layers(image):
+        entry = {'visible': layer.get_visible(), 'locked': layer.get_lock_alpha()}
+        if is_group(layer):
+            entry['expanded'] = layer.get_expanded()
+        state[layer.get_name()] = entry
+    return state
+
+def apply_layers_state(image, state):
+    """Restore a snapshot from capture_layers_state. Layers whose name isn't
+    in the snapshot (added/renamed since save) are left untouched."""
+    image.undo_group_start()
+    for layer in get_all_layers(image):
+        entry = state.get(layer.get_name())
+        if not entry:
+            continue
+        layer.set_visible(entry.get('visible', layer.get_visible()))
+        layer.set_lock_alpha(entry.get('locked', layer.get_lock_alpha()))
+        if is_group(layer) and 'expanded' in entry:
+            layer.set_expanded(entry['expanded'])
+    image.undo_group_end()
+    Gimp.displays_flush()
 
 #------------------------------------------------------------------------------
 # Operation dispatch
@@ -356,6 +471,43 @@ def create_panel(drawables=None):
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
     box.set_border_width(8)
 
+    notebook = Gtk.Notebook()
+    box.pack_start(notebook, True, True, 0)
+
+    def make_tab(title):
+        tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        tab.set_border_width(10)
+        tab_lbl = Gtk.Label(label=title)
+        tab_lbl.set_margin_start(12)
+        tab_lbl.set_margin_end(12)
+        tab_lbl.set_margin_top(4)
+        tab_lbl.set_margin_bottom(4)
+        notebook.append_page(tab, tab_lbl)
+        return tab
+
+    def _set_busy(widget, busy):
+        """Show/hide a wait cursor over the dialog while a slow op runs."""
+        win = widget.get_toplevel()
+        gdk_win = win.get_window() if win and win.get_window() else None
+        if not gdk_win:
+            return
+        gdk_win.set_cursor(
+            Gdk.Cursor.new_from_name(Gdk.Display.get_default(), 'wait') if busy else None)
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+
+    def with_busy(widget, fn):
+        _set_busy(widget, True)
+        try:
+            fn()
+        finally:
+            _set_busy(widget, False)
+
+    tab_ops    = make_tab('Batch Ops')
+    tab_layers = make_tab('Layers')
+    tab_sets   = make_tab('Sets')
+    tab_ignore = make_tab('Ignore')
+
     def get_image():
         images = Gimp.get_images()
         return images[0] if images else None
@@ -398,24 +550,41 @@ def create_panel(drawables=None):
 
     def make_btn(label, op):
         btn = Gtk.Button(label=label)
-        btn.connect('clicked', lambda w: run_op(op))
+        def on_click(w):
+            _set_busy(w, True)
+            try:
+                run_op(op)
+            finally:
+                _set_busy(w, False)
+        btn.connect('clicked', on_click)
         return btn
 
     def make_frame(title):
-        """Gtk.Frame with padded legend label and 6px outer margin."""
+        """Gtk.Frame with padded legend label and outer margin for section spacing."""
         lbl = Gtk.Label(label=f' {title} ')
         frame = Gtk.Frame()
         frame.set_label_widget(lbl)
-        frame.set_margin_top(6)
-        frame.set_margin_bottom(6)
-        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        inner.set_border_width(6)
+        frame.set_margin_top(4)
+        frame.set_margin_bottom(4)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        inner.set_border_width(8)
         frame.add(inner)
         return frame, inner
 
+    def add_blurb(inner, text):
+        """Small italic explanatory line at the top of a frame's contents."""
+        lbl = Gtk.Label()
+        lbl.set_markup(f'<small><i>{GLib.markup_escape_text(text, -1)}</i></small>')
+        lbl.set_line_wrap(True)
+        lbl.set_xalign(0)
+        lbl.set_margin_bottom(4)
+        inner.pack_start(lbl, False, False, 0)
+
     # ── Filter / Scope frame ──────────────────────────────────────────────────
     fs_frame, fs_box = make_frame('Filter / Scope')
-    box.pack_start(fs_frame, False, False, 0)
+    tab_ops.pack_start(fs_frame, False, False, 0)
+    add_blurb(fs_box, 'Filter narrows by layer name; Scope picks which layers the '
+                       'Visibility/Lock/Groups buttons below act on.')
 
     filter_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
     filter_entry = Gtk.Entry()
@@ -444,14 +613,19 @@ def create_panel(drawables=None):
     scope_buttons  = [scope_all, scope_others, scope_above, scope_below, scope_selected]
     for btn in scope_buttons:
         scope_flow.add(btn)
-    fs_box.pack_start(scope_flow, False, False, 0)
+    scope_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+    scope_label = Gtk.Label(label='Scope:')
+    scope_row.pack_start(scope_label, False, False, 0)
+    scope_row.pack_start(scope_flow, True, True, 0)
+    fs_box.pack_start(scope_row, False, False, 0)
 
     # ── Visibility / Lock / Groups frames (side by side) ───────────────────────
     vlg_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-    box.pack_start(vlg_row, False, False, 0)
+    tab_ops.pack_start(vlg_row, False, False, 0)
 
     vis_frame, vis_inner = make_frame('Visibility')
     vlg_row.pack_start(vis_frame, True, True, 0)
+    add_blurb(vis_inner, 'Show, hide, or toggle visibility for the current scope.')
     vis_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     for lbl, fn in [
         ('Show',   lambda img, sc, pt, d: apply_op(img, resolve_scope(img, sc, pt, d), lambda l: l.set_visible(True))),
@@ -463,6 +637,7 @@ def create_panel(drawables=None):
 
     lock_frame, lock_inner = make_frame('Lock')
     vlg_row.pack_start(lock_frame, True, True, 0)
+    add_blurb(lock_inner, 'Lock, unlock, or toggle alpha lock for the current scope.')
     lock_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     for lbl, fn in [
         ('Lock',   lambda img, sc, pt, d: apply_op(img, resolve_scope(img, sc, pt, d), lambda l: l.set_lock_alpha(True))),
@@ -474,6 +649,7 @@ def create_panel(drawables=None):
 
     grp_frame, grp_inner = make_frame('Groups')
     vlg_row.pack_start(grp_frame, True, True, 0)
+    add_blurb(grp_inner, 'Expand or collapse group layers in the current scope.')
     grp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     for lbl, fn in [
         ('Collapse', lambda img, sc, pt, d: apply_op(img, resolve_groups(img, sc, pt, d), lambda l: l.set_expanded(False))),
@@ -486,6 +662,7 @@ def create_panel(drawables=None):
     layer_counter = [1]
     group_counter = [1]
     sets_data     = [load_sets()]
+    states_data   = [load_states()]
 
     def refresh_sets_combo():
         sets_combo.remove_all()
@@ -573,6 +750,60 @@ def create_panel(drawables=None):
             save_sets(sets_data[0])
             refresh_sets_combo()
 
+    def refresh_states_combo():
+        states_combo.remove_all()
+        states_combo.append_text('-- saved views --')
+        for name in sorted(states_data[0].keys()):
+            states_combo.append_text(name)
+        states_combo.set_active(0)
+
+    def on_save_state(widget):
+        image = get_image()
+        if not image:
+            return
+        state_name = state_name_entry.get_text().strip()
+        if not state_name:
+            return
+        if state_name in states_data[0]:
+            dialog = Gtk.MessageDialog(
+                transient_for=state_name_entry.get_toplevel(),
+                flags=0,
+                message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.YES_NO,
+                text=f'Overwrite view "{state_name}"?'
+            )
+            response = dialog.run()
+            dialog.destroy()
+            if response != Gtk.ResponseType.YES:
+                state_name_entry.grab_focus()
+                state_name_entry.select_region(0, -1)
+                return
+        states_data[0][state_name] = capture_layers_state(image)
+        save_states(states_data[0])
+        refresh_states_combo()
+        state_name_entry.set_text('')
+
+    def on_restore_state(widget):
+        image = get_image()
+        if not image:
+            return
+        idx = states_combo.get_active()
+        if idx <= 0:
+            return
+        state = states_data[0].get(states_combo.get_active_text())
+        if state:
+            apply_layers_state(image, state)
+
+    def on_delete_state(widget):
+        idx = states_combo.get_active()
+        if idx <= 0:
+            return
+        state_name = states_combo.get_active_text()
+        if state_name in states_data[0]:
+            del states_data[0][state_name]
+            save_states(states_data[0])
+            refresh_states_combo()
+
     def on_context_changed(image=None):
         img = get_image()
         if not img:
@@ -600,6 +831,12 @@ def create_panel(drawables=None):
         add_set_btn.set_sensitive(has_sets)
         delete_set_btn.set_sensitive(has_sets)
 
+        # Layer View States enable/disable
+        has_states = bool(states_data[0])
+        states_combo.set_sensitive(has_states)
+        restore_state_btn.set_sensitive(has_states)
+        delete_state_btn.set_sensitive(has_states)
+
     def on_create_group(widget):
         image = get_image()
         if not image:
@@ -608,8 +845,15 @@ def create_panel(drawables=None):
         group_counter[0] = create_group_from_selected(
             image, prefix, group_counter[0], include_selected_check.get_active())
 
+    def on_new_from_selected(widget):
+        image = get_image()
+        if not image:
+            return
+        new_layer_from_selected(image)
+
     al_frame, al_inner = make_frame('Add Layers')
-    box.pack_start(al_frame, False, False, 0)
+    tab_layers.pack_start(al_frame, False, False, 0)
+    add_blurb(al_inner, 'Add blank layers above, below, or inside the active layer/group.')
 
     add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
     add_prefix_entry = Gtk.Entry()
@@ -620,11 +864,11 @@ def create_panel(drawables=None):
     add_count_spin.set_adjustment(Gtk.Adjustment(value=3, lower=1, upper=99, step_increment=1))
     add_count_spin.set_width_chars(3)
     add_above_btn = Gtk.Button(label='Above')
-    add_above_btn.connect('clicked', lambda w: on_add_layers(True))
+    add_above_btn.connect('clicked', lambda w: with_busy(w, lambda: on_add_layers(True)))
     add_below_btn = Gtk.Button(label='Below')
-    add_below_btn.connect('clicked', lambda w: on_add_layers(False))
+    add_below_btn.connect('clicked', lambda w: with_busy(w, lambda: on_add_layers(False)))
     add_in_btn = Gtk.Button(label='In Group')
-    add_in_btn.connect('clicked', lambda w: on_add_layers(True))
+    add_in_btn.connect('clicked', lambda w: with_busy(w, lambda: on_add_layers(True)))
     add_row.pack_start(add_prefix_entry, True,  True,  0)
     add_row.pack_start(add_count_spin,   False, False, 0)
     add_row.pack_start(add_above_btn,    False, False, 0)
@@ -632,27 +876,46 @@ def create_panel(drawables=None):
     add_row.pack_start(add_in_btn,       False, False, 0)
     al_inner.pack_start(add_row, False, False, 0)
 
+    cg_frame, cg_inner = make_frame('Create Group')
+    tab_layers.pack_start(cg_frame, False, False, 0)
+    add_blurb(cg_inner, 'Group the selected layers into a new group, or leave '
+                         '"Include Selected Layers" off to create an empty group.')
+
     grp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
     grp_prefix_entry = Gtk.Entry()
     grp_prefix_entry.set_text('New Group')
     grp_prefix_entry.set_tooltip_text('Group name prefix')
     grp_prefix_entry.set_width_chars(12)
-    grp_prefix_entry.connect('activate', on_create_group)
+    grp_prefix_entry.connect('activate', lambda w: with_busy(w, lambda: on_create_group(w)))
     create_grp_btn = Gtk.Button(label='Create Group')
     create_grp_btn.set_tooltip_text('Create a new group')
-    create_grp_btn.connect('clicked', on_create_group)
+    create_grp_btn.connect('clicked', lambda w: with_busy(w, lambda: on_create_group(w)))
     grp_row.pack_start(grp_prefix_entry, True,  True,  0)
     grp_row.pack_start(create_grp_btn,   False, False, 0)
-    al_inner.pack_start(grp_row, False, False, 0)
+    cg_inner.pack_start(grp_row, False, False, 0)
 
     include_selected_check = Gtk.CheckButton(label='Include Selected Layers')
     include_selected_check.set_active(True)
     include_selected_check.set_tooltip_text('When creating a group, move the currently selected layers into it')
-    al_inner.pack_start(include_selected_check, False, False, 0)
+    cg_inner.pack_start(include_selected_check, False, False, 0)
+
+    nfs_frame, nfs_inner = make_frame('New from Selected')
+    tab_layers.pack_start(nfs_frame, False, False, 0)
+    add_blurb(nfs_inner, 'Composite the currently selected layers/groups into one new '
+                          'layer, like GIMP\'s New from Visible. Originals are left untouched.')
+
+    new_from_sel_btn = Gtk.Button(label='New from Selected')
+    new_from_sel_btn.set_tooltip_text(
+        'Like New from Visible, but composites only the currently selected '
+        'layers/groups into a new layer (originals are left untouched)')
+    new_from_sel_btn.connect('clicked', lambda w: with_busy(w, lambda: on_new_from_selected(w)))
+    nfs_inner.pack_start(new_from_sel_btn, False, False, 0)
 
     # ── Layer Sets frame ──────────────────────────────────────────────────────
     ls_frame, ls_inner = make_frame('Layer Sets')
-    box.pack_start(ls_frame, False, False, 0)
+    tab_sets.pack_start(ls_frame, False, False, 0)
+    add_blurb(ls_inner, 'Save 2+ selected layers as a named set of layer names, then '
+                         're-add blank layers with those names later.')
 
     save_set_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
     set_name_entry = Gtk.Entry()
@@ -667,6 +930,11 @@ def create_panel(drawables=None):
     save_set_row.pack_start(save_set_btn,   False, False, 0)
     ls_inner.pack_start(save_set_row, False, False, 0)
 
+    saved_sets_label = Gtk.Label(label='Saved Sets:')
+    saved_sets_label.set_xalign(0)
+    saved_sets_label.set_margin_top(8)
+    ls_inner.pack_start(saved_sets_label, False, False, 0)
+
     apply_set_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
     sets_combo = Gtk.ComboBoxText()
     sets_combo.set_sensitive(False)
@@ -674,7 +942,7 @@ def create_panel(drawables=None):
     add_set_btn = Gtk.Button(label='Add')
     add_set_btn.set_sensitive(False)
     add_set_btn.set_tooltip_text('Add selected set at current layer position')
-    add_set_btn.connect('clicked', on_add_from_set)
+    add_set_btn.connect('clicked', lambda w: with_busy(w, lambda: on_add_from_set(w)))
     delete_set_btn = Gtk.Button(label='Delete Set')
     delete_set_btn.set_sensitive(False)
     delete_set_btn.connect('clicked', on_delete_set)
@@ -683,9 +951,50 @@ def create_panel(drawables=None):
     apply_set_row.pack_start(delete_set_btn, False, False, 0)
     ls_inner.pack_start(apply_set_row, False, False, 0)
 
+    # ── Layer View States frame ─────────────────────────────────────────────────
+    vs_frame, vs_inner = make_frame('Layer View States')
+    tab_sets.pack_start(vs_frame, False, False, 0)
+    add_blurb(vs_inner, 'Save the visibility/lock/expanded state of every layer under '
+                         'a name, then return to that exact view later.')
+
+    save_state_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+    state_name_entry = Gtk.Entry()
+    state_name_entry.set_placeholder_text('view name')
+    state_name_entry.set_width_chars(12)
+    state_name_entry.connect('activate', on_save_state)
+    save_state_btn = Gtk.Button(label='Save Current View')
+    save_state_btn.set_tooltip_text('Snapshot every layer\'s visibility/lock/expanded state under this name')
+    save_state_btn.connect('clicked', on_save_state)
+    save_state_row.pack_start(state_name_entry, True,  True,  0)
+    save_state_row.pack_start(save_state_btn,   False, False, 0)
+    vs_inner.pack_start(save_state_row, False, False, 0)
+
+    saved_views_label = Gtk.Label(label='Saved Views:')
+    saved_views_label.set_xalign(0)
+    saved_views_label.set_margin_top(8)
+    vs_inner.pack_start(saved_views_label, False, False, 0)
+
+    apply_state_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+    states_combo = Gtk.ComboBoxText()
+    states_combo.set_sensitive(False)
+    refresh_states_combo()
+    restore_state_btn = Gtk.Button(label='Restore')
+    restore_state_btn.set_sensitive(False)
+    restore_state_btn.set_tooltip_text('Apply the selected view to the current layers')
+    restore_state_btn.connect('clicked', lambda w: with_busy(w, lambda: on_restore_state(w)))
+    delete_state_btn = Gtk.Button(label='Delete View')
+    delete_state_btn.set_sensitive(False)
+    delete_state_btn.connect('clicked', on_delete_state)
+    apply_state_row.pack_start(states_combo,      True,  True,  0)
+    apply_state_row.pack_start(restore_state_btn, False, False, 0)
+    apply_state_row.pack_start(delete_state_btn,  False, False, 0)
+    vs_inner.pack_start(apply_state_row, False, False, 0)
+
     # ── Ignore frame ──────────────────────────────────────────────────────────
     ig_frame, ig_inner = make_frame('Ignore')
-    box.pack_start(ig_frame, False, False, 0)
+    tab_ignore.pack_start(ig_frame, False, False, 0)
+    add_blurb(ig_inner, 'Ignored layers (and everything inside an ignored group) are '
+                         'skipped by every Batch Ops action, regardless of scope.')
 
     # Connect a timer to poll active layer type and selection for context switching
     def poll_context():
@@ -707,7 +1016,6 @@ def create_panel(drawables=None):
     ignore_box.pack_start(ignore_btn, True, True, 0)
     ignore_box.pack_start(clear_ignore_btn, True, True, 0)
     ig_inner.pack_start(ignore_box, False, False, 0)
-    box.pack_start(Gtk.Separator(), False, False, 2)
 
     box.show_all()
     return box
